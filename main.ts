@@ -61,6 +61,17 @@ function cloneCube(c) {
   return { cp: c.cp.slice(), co: c.co.slice(), ep: c.ep.slice(), eo: c.eo.slice() };
 }
 
+function copyInto(from, to) {
+  for (let i = 0; i < 8; i++) {
+    to.cp[i] = from.cp[i];
+    to.co[i] = from.co[i];
+  }
+  for (let i = 0; i < 12; i++) {
+    to.ep[i] = from.ep[i];
+    to.eo[i] = from.eo[i];
+  }
+}
+
 // out = a * b: the arrangement a, then arrangement b's turns applied to it
 // (the subject's multiply: out.cp[to] = a.cp[b.cp[to]], orientations add).
 function mulInto(a, b, out) {
@@ -296,6 +307,31 @@ function getEdgePerm(ep) {
 // The moves phase 2 may use: U, U2, U', R2, F2, D, D2, D', L2, B2.
 const P2_MOVES = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
 
+const MOVE_FACE = [];
+for (let m = 0; m < 18; m++) MOVE_FACE.push((m / 3) | 0);
+
+// Canonical move order: never the same face twice in a row, and opposite
+// faces (face and face + 3, same axis) only in increasing face order, which
+// also rules out the f, opp(f), f sandwich. ALLOWED[prevFace + 1] lists the
+// moves that may follow prevFace (-1: the first move) under these rules;
+// ALLOWED2 does the same for phase 2, as indices into P2_MOVES.
+function allowedMoves(prevFace, moves) {
+  const out = [];
+  for (const m of moves) {
+    const face = MOVE_FACE[m];
+    if (face === prevFace) continue;
+    if (prevFace >= 0 && face % 3 === prevFace % 3 && face < prevFace) continue;
+    out.push(m);
+  }
+  return out;
+}
+const ALLOWED = [];
+const ALLOWED2 = [];
+for (let prev = -1; prev < 6; prev++) {
+  ALLOWED.push(allowedMoves(prev, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]));
+  ALLOWED2.push(allowedMoves(prev, P2_MOVES).map((m) => P2_MOVES.indexOf(m)));
+}
+
 let twistMove; // 2187 x 18
 let flipMove; // 2048 x 18
 let sliceMove; // 495 x 18
@@ -458,35 +494,41 @@ function solveView(viewCube, nodeLimit, bestLenIn, p2Budget, p2Slack) {
   const path = [];
   const path2 = [];
 
-  function bump() {
-    if (ep !== null && ++ep.n > ep.limit) throw EP_OUT;
-    if (++view.n > view.limit) throw VIEW_OUT;
-  }
-
   function dfs2(cn, ed, sp, depth, bound, lastFace) {
     if (cn === 0 && ed === 0 && sp === 0) return true;
     if (depth === bound) return false;
-    for (let k = 0; k < 10; k++) {
-      const m = P2_MOVES[k];
-      const face = (m / 3) | 0;
-      if (face === lastFace) continue;
-      if (lastFace >= 0 && face % 3 === lastFace % 3 && face < lastFace) continue;
+    const allowed = ALLOWED2[lastFace + 1];
+    for (let ai = 0; ai < allowed.length; ai++) {
+      const k = allowed[ai];
       const ncn = cornerMoveP2[cn * 10 + k];
       const ned = edgeMoveP2[ed * 10 + k];
       const nsp = slicePermMove[sp * 10 + k];
       const h = Math.max(pruneC2[ncn * 24 + nsp], pruneE2[ned * 24 + nsp]);
       if (depth + 1 + h > bound) continue;
-      bump();
-      path2.push(m);
-      if (dfs2(ncn, ned, nsp, depth + 1, bound, face)) return true;
+      if (ep !== null && ++ep.n > ep.limit) throw EP_OUT;
+      if (++view.n > view.limit) throw VIEW_OUT;
+      path2.push(P2_MOVES[k]);
+      if (dfs2(ncn, ned, nsp, depth + 1, bound, MOVE_FACE[P2_MOVES[k]])) return true;
       path2.pop();
     }
     return false;
   }
 
+  const scratchA = identityCube();
+  const scratchB = identityCube();
+
   function onEndpoint(depth) {
-    let st = cloneCube(viewCube);
-    for (const m of path) st = applyMove(st, m);
+    // Rebuild the endpoint's cubie state from the phase-1 path, in scratch.
+    copyInto(viewCube, scratchA);
+    let cur = scratchA;
+    let nxt = scratchB;
+    for (const m of path) {
+      mulInto(cur, MOVE_CUBES[m], nxt);
+      const t = cur;
+      cur = nxt;
+      nxt = t;
+    }
+    const st = cur;
     const cn = getCornerPerm(st.cp);
     const ed = getEdgePerm(st.ep);
     const sp = getSlicePerm(st.ep);
@@ -515,10 +557,9 @@ function solveView(viewCube, nodeLimit, bestLenIn, p2Budget, p2Slack) {
       if (tw === 0 && fl === 0 && sl === SLICE_GOAL) onEndpoint(depth);
       return;
     }
-    for (let m = 0; m < 18; m++) {
-      const face = (m / 3) | 0;
-      if (face === lastFace) continue;
-      if (lastFace >= 0 && face % 3 === lastFace % 3 && face < lastFace) continue;
+    const allowed = ALLOWED[lastFace + 1];
+    for (let ai = 0; ai < allowed.length; ai++) {
+      const m = allowed[ai];
       const ntw = twistMove[tw * 18 + m];
       const nfl = flipMove[fl * 18 + m];
       const nsl = sliceMove[sl * 18 + m];
@@ -528,9 +569,10 @@ function solveView(viewCube, nodeLimit, bestLenIn, p2Budget, p2Slack) {
         pruneTF[ntw * 2048 + nfl],
       );
       if (depth + 1 + h > bound) continue;
-      bump();
+      if (ep !== null && ++ep.n > ep.limit) throw EP_OUT;
+      if (++view.n > view.limit) throw VIEW_OUT;
       path.push(m);
-      dfs1(ntw, nfl, nsl, depth + 1, bound, face);
+      dfs1(ntw, nfl, nsl, depth + 1, bound, MOVE_FACE[m]);
       path.pop();
     }
   }
