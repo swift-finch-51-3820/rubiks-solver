@@ -285,3 +285,149 @@ function getCornerPerm(cp) {
 function getEdgePerm(ep) {
   return permIndex(ep.slice(0, 8));
 }
+
+// ---------------------------------------------------------------------------
+// Move tables and pruning tables, all generated at startup from the cubie
+// model (nothing is shipped but this source). A coordinate's next value under
+// a move depends only on the coordinate itself, so each table is built by
+// composing a representative arrangement with the move's own arrays.
+// ---------------------------------------------------------------------------
+
+// The moves phase 2 may use: U, U2, U', R2, F2, D, D2, D', L2, B2.
+const P2_MOVES = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
+
+let twistMove; // 2187 x 18
+let flipMove; // 2048 x 18
+let sliceMove; // 495 x 18
+let cornerMove; // 40320 x 18
+let cornerMoveP2; // 40320 x 10, cornerMove reindexed by P2_MOVES
+let edgeMoveP2; // 40320 x 10: permutation of the 8 U/D edges, phase-2 moves
+let slicePermMove; // 24 x 10: order of the slice edges, phase-2 moves
+
+let pruneTS; // (twist, slice) -> moves to twist 0 with slice home
+let pruneFS; // (flip, slice) -> moves to flip 0 with slice home
+let pruneTF; // (twist, flip) -> moves to twist 0 and flip 0
+let pruneC2; // (cornerPerm, slicePerm) -> phase-2 moves to both home
+let pruneE2; // (edgePerm, slicePerm) -> phase-2 moves to both home
+
+function buildMoveTables() {
+  const mcp = MOVE_CUBES.map((c) => c.cp);
+  const mco = MOVE_CUBES.map((c) => c.co);
+  const mep = MOVE_CUBES.map((c) => c.ep);
+  const meo = MOVE_CUBES.map((c) => c.eo);
+
+  twistMove = new Uint16Array(2187 * 18);
+  for (let t = 0; t < 2187; t++) {
+    const co = setTwist(t);
+    const nco = new Array(8);
+    for (let m = 0; m < 18; m++) {
+      const mc = mcp[m];
+      const mo = mco[m];
+      for (let to = 0; to < 8; to++) nco[to] = (co[mc[to]] + mo[to]) % 3;
+      twistMove[t * 18 + m] = getTwist(nco);
+    }
+  }
+
+  flipMove = new Uint16Array(2048 * 18);
+  for (let f = 0; f < 2048; f++) {
+    const eo = setFlip(f);
+    const neo = new Array(12);
+    for (let m = 0; m < 18; m++) {
+      const me = mep[m];
+      const mo = meo[m];
+      for (let to = 0; to < 12; to++) neo[to] = (eo[me[to]] + mo[to]) % 2;
+      flipMove[f * 18 + m] = getFlip(neo);
+    }
+  }
+
+  sliceMove = new Uint16Array(495 * 18);
+  for (let s = 0; s < 495; s++) {
+    const pos = slicePositions(s);
+    const ep = new Array(12);
+    let fill = 0;
+    for (let j = 0; j < 12; j++) {
+      const k = pos.indexOf(j);
+      ep[j] = k >= 0 ? 8 + k : fill++;
+    }
+    const nep = new Array(12);
+    for (let m = 0; m < 18; m++) {
+      const me = mep[m];
+      for (let to = 0; to < 12; to++) nep[to] = ep[me[to]];
+      sliceMove[s * 18 + m] = getSlice(nep);
+    }
+  }
+
+  cornerMove = new Uint16Array(40320 * 18);
+  for (let c = 0; c < 40320; c++) {
+    const cp = permFromIndex(c, 8);
+    const ncp = new Array(8);
+    for (let m = 0; m < 18; m++) {
+      const mc = mcp[m];
+      for (let to = 0; to < 8; to++) ncp[to] = cp[mc[to]];
+      cornerMove[c * 18 + m] = permIndex(ncp);
+    }
+  }
+
+  cornerMoveP2 = new Uint16Array(40320 * 10);
+  for (let c = 0; c < 40320; c++) {
+    for (let k = 0; k < 10; k++) cornerMoveP2[c * 10 + k] = cornerMove[c * 18 + P2_MOVES[k]];
+  }
+
+  edgeMoveP2 = new Uint16Array(40320 * 10);
+  slicePermMove = new Uint16Array(24 * 10);
+  {
+    const nep = new Array(12);
+    for (let e = 0; e < 40320; e++) {
+      const ep = permFromIndex(e, 8).concat([8, 9, 10, 11]);
+      for (let k = 0; k < 10; k++) {
+        const me = mep[P2_MOVES[k]];
+        for (let to = 0; to < 12; to++) nep[to] = ep[me[to]];
+        edgeMoveP2[e * 10 + k] = permIndex(nep.slice(0, 8));
+      }
+    }
+    for (let s = 0; s < 24; s++) {
+      const order = permFromIndex(s, 4);
+      const ep = [0, 1, 2, 3, 4, 5, 6, 7, 8 + order[0], 8 + order[1], 8 + order[2], 8 + order[3]];
+      for (let k = 0; k < 10; k++) {
+        const me = mep[P2_MOVES[k]];
+        for (let to = 0; to < 12; to++) nep[to] = ep[me[to]];
+        slicePermMove[s * 10 + k] = getSlicePerm(nep);
+      }
+    }
+  }
+}
+
+// Breadth-first distances over a pair of coordinates: state (a, b) lives at
+// a * dimB + b, and move k sends a through tableA and b through tableB.
+function bfsPrune(size, root, dimB, tableA, tableB, kMoves) {
+  const dist = new Uint8Array(size).fill(255);
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  dist[root] = 0;
+  queue[tail++] = root;
+  while (head < tail) {
+    const cur = queue[head++];
+    const a = (cur / dimB) | 0;
+    const b = cur - a * dimB;
+    const d = dist[cur] + 1;
+    const ab = a * kMoves;
+    const bb = b * kMoves;
+    for (let k = 0; k < kMoves; k++) {
+      const nidx = tableA[ab + k] * dimB + tableB[bb + k];
+      if (dist[nidx] === 255) {
+        dist[nidx] = d;
+        queue[tail++] = nidx;
+      }
+    }
+  }
+  return dist;
+}
+
+function buildPruneTables() {
+  pruneTS = bfsPrune(2187 * 495, SLICE_GOAL, 495, twistMove, sliceMove, 18);
+  pruneFS = bfsPrune(2048 * 495, SLICE_GOAL, 495, flipMove, sliceMove, 18);
+  pruneTF = bfsPrune(2187 * 2048, 0, 2048, twistMove, flipMove, 18);
+  pruneC2 = bfsPrune(40320 * 24, 0, 24, cornerMoveP2, slicePermMove, 10);
+  pruneE2 = bfsPrune(40320 * 24, 0, 24, edgeMoveP2, slicePermMove, 10);
+}
