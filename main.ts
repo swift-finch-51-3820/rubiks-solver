@@ -596,9 +596,15 @@ const ROTX_SRC = (() => {
 
 function rotateFaceletsX(s) {
   const out = new Array(54);
-  for (let t = 0; t < 54; t++) out[t] = s[ROTX_SRC[t]];
+  for (let t = 0; t < 54; t++) out[t] = RENAME_X[s[ROTX_SRC[t]]];
   return out.join('');
 }
+
+// A physically rotated cube is described in the rotated frame: every sticker
+// keeps the colour of its home face, and the rotation carries home faces
+// F -> U, U -> B, B -> D, D -> F (R and L stay), so the letters are renamed
+// by the same carrying to put the centres back in their places.
+const RENAME_X = { U: 'B', R: 'R', F: 'U', D: 'F', L: 'L', B: 'D' };
 
 // FACE_MAP_X[f'] = the original face a move on face f' of the rotated cube
 // turns: the face whose centre the rotation carried to f'.
