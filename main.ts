@@ -1,0 +1,287 @@
+// rubiks-solver — a two-phase (Kociemba) Rubik's Cube solver, an entry for
+// make.fun's "Build the best Rubik's Cube solver" (rubiks-cube-solver-01-run-20261206).
+//
+// The program reads every instance of a set (directories i001..i010 under the
+// input directory, each holding cube.txt: a 54-letter facelet string in
+// Kociemba's order, faces U, R, F, D, L, B) and writes each answer as
+// solution.txt in the output directory: a move string in the half-turn metric
+// (U, U2 and U' each count one move).
+//
+// Method: two-phase search. Phase 1 brings the cube into the subgroup
+// G1 = <U, D, R2, L2, F2, B2> — corner twist 0, edge flip 0, the four slice
+// edges in the middle layer — by IDA* over the twist / flip / slice
+// coordinates, guided by three BFS pruning tables: (twist x slice),
+// (flip x slice) and (twist x flip). Phase 2 solves inside G1 by IDA* over
+// the corner-permutation / edge-permutation / slice-permutation coordinates
+// with two more pruning tables and a small per-endpoint node budget.
+// Every cube is attacked from three views — the cube itself, its inverse and
+// one whole-cube rotation conjugate (rotX) — with a fixed deterministic node
+// budget split 40 / 35 / 25 between them and the best solution so far passed
+// on as the bar each later view must beat. Every candidate is verified
+// against the original cube before it is accepted.
+//
+// All budgets are node counts, never the clock, and nothing here reads the
+// time, the environment or any randomness: two runs write identical bytes.
+
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// ---------------------------------------------------------------------------
+// Cubie model. Corners URF, UFL, ULB, UBR, DFR, DLF, DBL, DRB and edges
+// UR, UF, UL, UB, DR, DF, DL, DB, FR, FL, BL, BR, numbered so; faces
+// U, R, F, D, L, B numbered 0..5. A move is face * 3 + power, power 0 a
+// clockwise quarter turn, 1 a half turn, 2 a counter-clockwise quarter turn.
+// ---------------------------------------------------------------------------
+
+const FACES = 'URFDLB';
+
+const BASIC = [
+  // U
+  { cp: [3, 0, 1, 2, 4, 5, 6, 7], co: [0, 0, 0, 0, 0, 0, 0, 0], ep: [3, 0, 1, 2, 4, 5, 6, 7], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  // R
+  { cp: [4, 1, 2, 0, 7, 5, 6, 3], co: [2, 0, 0, 1, 1, 0, 0, 2], ep: [8, 1, 2, 3, 11, 5, 6, 7, 4, 9, 10, 0], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  // F
+  { cp: [1, 5, 2, 3, 0, 4, 6, 7], co: [1, 2, 0, 0, 2, 1, 0, 0], ep: [0, 9, 2, 3, 4, 8, 6, 7, 1, 5, 10, 11], eo: [0, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0] },
+  // D
+  { cp: [0, 1, 2, 3, 5, 6, 7, 4], co: [0, 0, 0, 0, 0, 0, 0, 0], ep: [0, 1, 2, 3, 5, 6, 7, 4, 8, 9, 10, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  // L
+  { cp: [0, 2, 6, 3, 4, 1, 5, 7], co: [0, 1, 2, 0, 0, 2, 1, 0], ep: [0, 1, 10, 3, 4, 5, 9, 7, 8, 2, 6, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  // B
+  { cp: [0, 1, 3, 7, 4, 5, 2, 6], co: [0, 0, 1, 2, 0, 0, 2, 1], ep: [0, 1, 2, 11, 4, 5, 6, 9, 8, 10, 3, 7], eo: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1] },
+];
+
+function identityCube() {
+  return {
+    cp: [0, 1, 2, 3, 4, 5, 6, 7], co: [0, 0, 0, 0, 0, 0, 0, 0],
+    ep: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  };
+}
+
+function cloneCube(c) {
+  return { cp: c.cp.slice(), co: c.co.slice(), ep: c.ep.slice(), eo: c.eo.slice() };
+}
+
+// out = a * b: the arrangement a, then arrangement b's turns applied to it
+// (the subject's multiply: out.cp[to] = a.cp[b.cp[to]], orientations add).
+function mulInto(a, b, out) {
+  for (let to = 0; to < 8; to++) {
+    const from = b.cp[to];
+    out.cp[to] = a.cp[from];
+    out.co[to] = (a.co[from] + b.co[to]) % 3;
+  }
+  for (let to = 0; to < 12; to++) {
+    const from = b.ep[to];
+    out.ep[to] = a.ep[from];
+    out.eo[to] = (a.eo[from] + b.eo[to]) % 2;
+  }
+  return out;
+}
+
+function mul(a, b) {
+  return mulInto(a, b, identityCube());
+}
+
+// The 18 moves as cubie cubes: MOVE_CUBES[face * 3 + power].
+const MOVE_CUBES = [];
+for (let face = 0; face < 6; face++) {
+  let c = identityCube();
+  for (let power = 0; power < 3; power++) {
+    c = mul(c, BASIC[face]);
+    MOVE_CUBES.push(cloneCube(c));
+  }
+}
+
+function applyMove(c, m) {
+  return mul(c, MOVE_CUBES[m]);
+}
+
+function isSolved(c) {
+  for (let i = 0; i < 8; i++) if (c.cp[i] !== i || c.co[i] !== 0) return false;
+  for (let i = 0; i < 12; i++) if (c.ep[i] !== i || c.eo[i] !== 0) return false;
+  return true;
+}
+
+// The inverse arrangement: inv * c and c * inv are both the identity.
+function inverseCube(c) {
+  const inv = identityCube();
+  for (let i = 0; i < 8; i++) inv.cp[c.cp[i]] = i;
+  for (let to = 0; to < 8; to++) inv.co[to] = (3 - c.co[inv.cp[to]]) % 3;
+  for (let i = 0; i < 12; i++) inv.ep[c.ep[i]] = i;
+  for (let to = 0; to < 12; to++) inv.eo[to] = c.eo[inv.ep[to]];
+  return inv;
+}
+
+// ---------------------------------------------------------------------------
+// Facelet strings. Facelet index = face * 9 + (row * 3 + col), each face read
+// row by row as seen from outside with U up (F at the bottom of U's picture,
+// F at the top of D's).
+// ---------------------------------------------------------------------------
+
+const fl = (face, n) => 9 * FACES.indexOf(face) + n - 1;
+const CORNER_FACELET = [
+  [fl('U', 9), fl('R', 1), fl('F', 3)], [fl('U', 7), fl('F', 1), fl('L', 3)],
+  [fl('U', 1), fl('L', 1), fl('B', 3)], [fl('U', 3), fl('B', 1), fl('R', 3)],
+  [fl('D', 3), fl('F', 9), fl('R', 7)], [fl('D', 1), fl('L', 9), fl('F', 7)],
+  [fl('D', 7), fl('B', 9), fl('L', 7)], [fl('D', 9), fl('R', 9), fl('B', 7)],
+];
+const EDGE_FACELET = [
+  [fl('U', 6), fl('R', 2)], [fl('U', 8), fl('F', 2)], [fl('U', 4), fl('L', 2)], [fl('U', 2), fl('B', 2)],
+  [fl('D', 6), fl('R', 8)], [fl('D', 2), fl('F', 8)], [fl('D', 4), fl('L', 8)], [fl('D', 8), fl('B', 8)],
+  [fl('F', 6), fl('R', 4)], [fl('F', 4), fl('L', 6)], [fl('B', 6), fl('L', 4)], [fl('B', 4), fl('R', 6)],
+];
+const CORNER_COLOR = ['URF', 'UFL', 'ULB', 'UBR', 'DFR', 'DLF', 'DBL', 'DRB'];
+const EDGE_COLOR = ['UR', 'UF', 'UL', 'UB', 'DR', 'DF', 'DL', 'DB', 'FR', 'FL', 'BL', 'BR'];
+
+// The cube a facelet string names, or null when it names none.
+function fromFacelets(s) {
+  if (typeof s !== 'string' || !/^[URFDLB]{54}$/.test(s)) return null;
+  for (let i = 0; i < 6; i++) if (s[9 * i + 4] !== FACES[i]) return null;
+  const c = identityCube();
+  const seenC = new Set();
+  for (let i = 0; i < 8; i++) {
+    let ori = 0;
+    while (ori < 3 && s[CORNER_FACELET[i][ori]] !== 'U' && s[CORNER_FACELET[i][ori]] !== 'D') ori++;
+    if (ori === 3) return null;
+    const col1 = s[CORNER_FACELET[i][(ori + 1) % 3]];
+    const col2 = s[CORNER_FACELET[i][(ori + 2) % 3]];
+    const j = CORNER_COLOR.findIndex((cc) => cc[0] === s[CORNER_FACELET[i][ori]] && cc[1] === col1 && cc[2] === col2);
+    if (j < 0 || seenC.has(j)) return null;
+    seenC.add(j);
+    c.cp[i] = j;
+    c.co[i] = ori;
+  }
+  const seenE = new Set();
+  for (let i = 0; i < 12; i++) {
+    const a = s[EDGE_FACELET[i][0]];
+    const b = s[EDGE_FACELET[i][1]];
+    let j = EDGE_COLOR.findIndex((ec) => ec[0] === a && ec[1] === b);
+    let o = 0;
+    if (j < 0) {
+      j = EDGE_COLOR.findIndex((ec) => ec[0] === b && ec[1] === a);
+      o = 1;
+    }
+    if (j < 0 || seenE.has(j)) return null;
+    seenE.add(j);
+    c.ep[i] = j;
+    c.eo[i] = o;
+  }
+  return c;
+}
+
+// ---------------------------------------------------------------------------
+// Coordinates. twist: corner orientation in base 3 (first 7 corners), 0..2186.
+// flip: edge orientation in base 2 (first 11 edges), 0..2047. slice: the
+// combination of the 4 positions the slice edges (8..11) occupy, 0..494, in
+// combinatorial number system order; the solved combination (positions
+// 8, 9, 10, 11) is SLICE_GOAL. Permutations use Lehmer (factorial) codes.
+// ---------------------------------------------------------------------------
+
+const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
+const BINOM = [];
+for (let n = 0; n <= 12; n++) {
+  BINOM.push([]);
+  for (let k = 0; k <= 12; k++) {
+    BINOM[n].push(k === 0 ? 1 : n === 0 ? 0 : BINOM[n - 1][k - 1] + BINOM[n - 1][k]);
+  }
+}
+
+function getTwist(co) {
+  let t = 0;
+  for (let i = 0; i < 7; i++) t = t * 3 + co[i];
+  return t;
+}
+
+function setTwist(t) {
+  const co = [0, 0, 0, 0, 0, 0, 0, 0];
+  let sum = 0;
+  for (let i = 6; i >= 0; i--) {
+    co[i] = t % 3;
+    sum += co[i];
+    t = (t / 3) | 0;
+  }
+  co[7] = (3 - (sum % 3)) % 3;
+  return co;
+}
+
+function getFlip(eo) {
+  let f = 0;
+  for (let i = 0; i < 11; i++) f = f * 2 + eo[i];
+  return f;
+}
+
+function setFlip(f) {
+  const eo = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  let sum = 0;
+  for (let i = 10; i >= 0; i--) {
+    eo[i] = f % 2;
+    sum += eo[i];
+    f = (f / 2) | 0;
+  }
+  eo[11] = sum % 2;
+  return eo;
+}
+
+function getSlice(ep) {
+  let idx = 0;
+  let k = 0;
+  for (let j = 0; j < 12; j++) {
+    if (ep[j] >= 8) {
+      idx += BINOM[j][k + 1];
+      k++;
+    }
+  }
+  return idx;
+}
+
+// The 4 slice positions (ascending) a slice coordinate names.
+function slicePositions(idx) {
+  const pos = [0, 0, 0, 0];
+  for (let k = 4; k >= 1; k--) {
+    let p = k - 1;
+    while (BINOM[p + 1][k] <= idx) p++;
+    pos[k - 1] = p;
+    idx -= BINOM[p][k];
+  }
+  return pos;
+}
+
+const SLICE_GOAL = getSlice([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+// The order of the slice edges among their positions, as a Lehmer code 0..23.
+function getSlicePerm(ep) {
+  const seq = [];
+  for (let j = 0; j < 12; j++) if (ep[j] >= 8) seq.push(ep[j] - 8);
+  return permIndex(seq);
+}
+
+function permIndex(a) {
+  let idx = 0;
+  const n = a.length;
+  for (let i = 0; i < n - 1; i++) {
+    let cnt = 0;
+    for (let j = i + 1; j < n; j++) if (a[j] < a[i]) cnt++;
+    idx += cnt * FACT[n - 1 - i];
+  }
+  return idx;
+}
+
+function permFromIndex(idx, n) {
+  const avail = [];
+  for (let i = 0; i < n; i++) avail.push(i);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const f = FACT[n - 1 - i];
+    const d = (idx / f) | 0;
+    idx -= d * f;
+    out.push(avail.splice(d, 1)[0]);
+  }
+  return out;
+}
+
+function getCornerPerm(cp) {
+  return permIndex(cp);
+}
+
+function getEdgePerm(ep) {
+  return permIndex(ep.slice(0, 8));
+}
