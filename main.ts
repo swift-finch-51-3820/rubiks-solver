@@ -431,3 +431,253 @@ function buildPruneTables() {
   pruneC2 = bfsPrune(40320 * 24, 0, 24, cornerMoveP2, slicePermMove, 10);
   pruneE2 = bfsPrune(40320 * 24, 0, 24, edgeMoveP2, slicePermMove, 10);
 }
+
+// ---------------------------------------------------------------------------
+// Search. Phase 1: IDA* over (twist, flip, slice) to the G1 goal, pruning
+// with the max of the three phase-1 tables and canonical move ordering (no
+// face twice in a row; opposite faces only in increasing face order). Each
+// endpoint is handed to phase 2: IDA* over (cornerPerm, edgePerm, slicePerm)
+// with the max of the two phase-2 tables, a depth cap of lb2 + slack and a
+// small per-endpoint node budget. All counters count nodes, never time.
+// ---------------------------------------------------------------------------
+
+const NODE_BUDGET_PER_CUBE = 2000000;
+const VIEW_BUDGETS = [800000, 700000, 500000]; // identity, inverse, rotX
+const P2_NODE_BUDGET = 20000;
+const P2_SLACK = 2;
+const PERFECT = 14; // 14 moves scores the maximum on any par (14..16)
+
+const VIEW_OUT = {};
+const EP_OUT = {};
+
+function solveView(viewCube, nodeLimit, bestLenIn, p2Budget, p2Slack) {
+  const view = { n: 0, limit: nodeLimit };
+  let ep = null;
+  let bestLen = bestLenIn;
+  let bestMoves = null;
+  const path = [];
+  const path2 = [];
+
+  function bump() {
+    if (ep !== null && ++ep.n > ep.limit) throw EP_OUT;
+    if (++view.n > view.limit) throw VIEW_OUT;
+  }
+
+  function dfs2(cn, ed, sp, depth, bound, lastFace) {
+    if (cn === 0 && ed === 0 && sp === 0) return true;
+    if (depth === bound) return false;
+    for (let k = 0; k < 10; k++) {
+      const m = P2_MOVES[k];
+      const face = (m / 3) | 0;
+      if (face === lastFace) continue;
+      if (lastFace >= 0 && face % 3 === lastFace % 3 && face < lastFace) continue;
+      const ncn = cornerMoveP2[cn * 10 + k];
+      const ned = edgeMoveP2[ed * 10 + k];
+      const nsp = slicePermMove[sp * 10 + k];
+      const h = Math.max(pruneC2[ncn * 24 + nsp], pruneE2[ned * 24 + nsp]);
+      if (depth + 1 + h > bound) continue;
+      bump();
+      path2.push(m);
+      if (dfs2(ncn, ned, nsp, depth + 1, bound, face)) return true;
+      path2.pop();
+    }
+    return false;
+  }
+
+  function onEndpoint(depth) {
+    let st = cloneCube(viewCube);
+    for (const m of path) st = applyMove(st, m);
+    const cn = getCornerPerm(st.cp);
+    const ed = getEdgePerm(st.ep);
+    const sp = getSlicePerm(st.ep);
+    const lb2 = Math.max(pruneC2[cn * 24 + sp], pruneE2[ed * 24 + sp]);
+    if (depth + lb2 >= bestLen) return;
+    const limit2 = Math.min(bestLen - depth - 1, lb2 + p2Slack);
+    ep = { n: 0, limit: p2Budget };
+    try {
+      for (let b2 = lb2; b2 <= limit2; b2++) {
+        path2.length = 0;
+        if (dfs2(cn, ed, sp, 0, b2, -1)) {
+          bestLen = depth + path2.length;
+          bestMoves = path.concat(path2);
+          break;
+        }
+      }
+    } catch (e) {
+      if (e !== EP_OUT) throw e;
+    } finally {
+      ep = null;
+    }
+  }
+
+  function dfs1(tw, fl, sl, depth, bound, lastFace) {
+    if (depth === bound) {
+      if (tw === 0 && fl === 0 && sl === SLICE_GOAL) onEndpoint(depth);
+      return;
+    }
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === lastFace) continue;
+      if (lastFace >= 0 && face % 3 === lastFace % 3 && face < lastFace) continue;
+      const ntw = twistMove[tw * 18 + m];
+      const nfl = flipMove[fl * 18 + m];
+      const nsl = sliceMove[sl * 18 + m];
+      const h = Math.max(
+        pruneTS[ntw * 495 + nsl],
+        pruneFS[nfl * 495 + nsl],
+        pruneTF[ntw * 2048 + nfl],
+      );
+      if (depth + 1 + h > bound) continue;
+      bump();
+      path.push(m);
+      dfs1(ntw, nfl, nsl, depth + 1, bound, face);
+      path.pop();
+    }
+  }
+
+  const tw0 = getTwist(viewCube.co);
+  const fl0 = getFlip(viewCube.eo);
+  const sl0 = getSlice(viewCube.ep);
+  const hStart = Math.max(
+    pruneTS[tw0 * 495 + sl0],
+    pruneFS[fl0 * 495 + sl0],
+    pruneTF[tw0 * 2048 + fl0],
+  );
+  try {
+    for (let bound = hStart; bound < bestLen; bound++) {
+      dfs1(tw0, fl0, sl0, 0, bound, -1);
+      if (bestLen <= PERFECT) break;
+    }
+  } catch (e) {
+    if (e !== VIEW_OUT) throw e;
+  }
+  return bestMoves;
+}
+
+// ---------------------------------------------------------------------------
+// The rotX view: the cube rotated a quarter turn about the R-L axis, at the
+// facelet level. Facelet positions use 3D coordinates read off the net (U up,
+// F at the bottom of U's picture and the top of D's); rotX sends
+// (x, y, z) to (x, z, -y). A move made in the rotated frame turns the layer
+// whose centre the rotation carried to that face, with the same power.
+// ---------------------------------------------------------------------------
+
+const FACE_NORMALS = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+
+function faceletPosNormal(idx) {
+  const face = (idx / 9) | 0;
+  const r = ((idx % 9) / 3) | 0;
+  const c = idx % 3;
+  let pos;
+  if (face === 0) pos = [c - 1, 1, r - 1]; // U: F at the bottom of the picture
+  else if (face === 1) pos = [1, 1 - r, 1 - c]; // R: F on the left of the picture
+  else if (face === 2) pos = [c - 1, 1 - r, 1]; // F
+  else if (face === 3) pos = [c - 1, -1, 1 - r]; // D: F at the top of the picture
+  else if (face === 4) pos = [-1, 1 - r, c - 1]; // L: B on the left of the picture
+  else pos = [1 - c, 1 - r, -1]; // B: R on the left of the picture
+  return [pos, FACE_NORMALS[face]];
+}
+
+const rotXinvVec = ([x, y, z]) => [x, -z, y];
+
+const ROTX_SRC = (() => {
+  const byKey = new Map();
+  for (let i = 0; i < 54; i++) {
+    const [p, n] = faceletPosNormal(i);
+    byKey.set(p.join(',') + '|' + n.join(','), i);
+  }
+  const src = new Array(54);
+  for (let t = 0; t < 54; t++) {
+    const [p, n] = faceletPosNormal(t);
+    src[t] = byKey.get(rotXinvVec(p).join(',') + '|' + rotXinvVec(n).join(','));
+  }
+  return src;
+})();
+
+function rotateFaceletsX(s) {
+  const out = new Array(54);
+  for (let t = 0; t < 54; t++) out[t] = s[ROTX_SRC[t]];
+  return out.join('');
+}
+
+// FACE_MAP_X[f'] = the original face a move on face f' of the rotated cube
+// turns: the face whose centre the rotation carried to f'.
+const FACE_MAP_X = FACE_NORMALS.map((n) => {
+  const rn = rotXinvVec(n);
+  return FACE_NORMALS.findIndex((m) => m[0] === rn[0] && m[1] === rn[1] && m[2] === rn[2]);
+});
+
+function invertSequence(ms) {
+  const out = [];
+  for (let i = ms.length - 1; i >= 0; i--) {
+    const m = ms[i];
+    out.push(m - (m % 3) + [2, 1, 0][m % 3]);
+  }
+  return out;
+}
+
+function rotXSequence(ms) {
+  return ms.map((m) => FACE_MAP_X[(m / 3) | 0] * 3 + (m % 3));
+}
+
+function verify(cube, ms) {
+  let st = cloneCube(cube);
+  for (const m of ms) st = applyMove(st, m);
+  return isSolved(st);
+}
+
+// Solve one cube (its facelet string) to the best move sequence found.
+function solveCube(facelets) {
+  const cube = fromFacelets(facelets);
+  if (cube === null) return [];
+  const views = [
+    { cube, mapBack: (ms) => ms },
+    { cube: inverseCube(cube), mapBack: invertSequence },
+    { cube: fromFacelets(rotateFaceletsX(facelets)), mapBack: rotXSequence },
+  ];
+  let best = null;
+  for (let v = 0; v < 3; v++) {
+    if (views[v].cube === null) continue;
+    const found = solveView(
+      views[v].cube,
+      VIEW_BUDGETS[v],
+      best === null ? Infinity : best.length,
+      P2_NODE_BUDGET,
+      P2_SLACK,
+    );
+    if (found !== null) {
+      const mapped = views[v].mapBack(found);
+      if (verify(cube, mapped) && (best === null || mapped.length < best.length)) {
+        best = mapped;
+        if (best.length <= PERFECT) break;
+      }
+    }
+  }
+  if (best === null) {
+    // Safety net with far larger deterministic budgets; the search above is
+    // expected always to find a solution long before this is needed.
+    const found = solveView(cube, 6000000, Infinity, 200000, 4);
+    if (found !== null && verify(cube, found)) best = found;
+  }
+  return best === null ? [] : best;
+}
+
+// ---------------------------------------------------------------------------
+// Main run: build the tables once, then answer every instance of the set.
+// ---------------------------------------------------------------------------
+
+function moveName(m) {
+  return FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
+}
+
+buildMoveTables();
+buildPruneTables();
+
+const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+for (const id of readdirSync(INPUT_DIR).sort()) {
+  const s = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
+  const moves = solveCube(s);
+  mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
+  writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+}
